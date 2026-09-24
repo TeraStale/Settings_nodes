@@ -10,14 +10,250 @@ set -e  # Остановить при ошибке
 # Параметры
 SSH_KEY="$1"
 SSH_PORT="${2:-10022}"
+SYSTEM="${3:-}"
 
+# Выбор целевой системы
+prompt_system() {
+    echo "Выберите систему, под которую будет использоваться скрипт:"
+    echo "1) Ubuntu/Debian"
+    echo "2) RHEL/CentOS/Fedora"
+    echo "3) Arch Linux"
+    echo "4) Автоопределение"
+    read -r SYSTEM_CHOICE
+
+    case "${SYSTEM_CHOICE:-4}" in
+        1) SYSTEM="debian" ;;
+        2) SYSTEM="rhel" ;;
+        3) SYSTEM="arch" ;;
+        *)
+            if [ -f /etc/os-release ]; then
+                . /etc/os-release
+                case "${ID:-}" in
+                    ubuntu|debian) SYSTEM="debian" ;;
+                    centos|rhel|rocky|almalinux|fedora) SYSTEM="rhel" ;;
+                    arch|manjaro) SYSTEM="arch" ;;
+                    *) SYSTEM="debian" ;;
+                esac
+            else
+                SYSTEM="debian"
+            fi
+            ;;
+    esac
+}
+
+if [ -z "$SYSTEM" ]; then
+    prompt_system
+fi
+
+case "$SYSTEM" in
+    debian) PKG_MANAGER="apt-get" ;;
+    rhel) PKG_MANAGER="dnf" ;;
+    arch) PKG_MANAGER="pacman" ;;
+    *) SYSTEM="debian" ; PKG_MANAGER="apt-get" ;;
+esac
+
+show_system_details() {
+    local os_name="unknown"
+    local os_version="unknown"
+    local os_codename="unknown"
+    local kernel
+    local architecture
+    local hostname_value
+    local init_system
+    local network_interface
+    local ip_addresses
+    local bbr_available
+
+    if [ -f /etc/os-release ]; then
+        . /etc/os-release
+        os_name="${PRETTY_NAME:-${NAME:-unknown}}"
+        os_version="${VERSION_ID:-unknown}"
+        os_codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-unknown}}"
+    fi
+
+    kernel=$(uname -r 2>/dev/null || echo "unknown")
+    architecture=$(uname -m 2>/dev/null || echo "unknown")
+    hostname_value=$(hostname 2>/dev/null || echo "unknown")
+    init_system=$(ps -p 1 -o comm= 2>/dev/null || echo "unknown")
+    network_interface=$(ip route 2>/dev/null | awk '/default/ {print $5; exit}')
+    network_interface="${network_interface:-unknown}"
+    ip_addresses=$(ip -brief address show 2>/dev/null | sed 's/[[:space:]]\+/ /g' || echo "unavailable")
+    bbr_available=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "unknown")
+
+    echo
+    echo "========== Сведения о системе =========="
+    echo "Дистрибутив:        $os_name"
+    echo "Версия:             $os_version"
+    echo "Кодовое имя:        $os_codename"
+    echo "Тип скрипта:        $SYSTEM"
+    echo "Пакетный менеджер:  $PKG_MANAGER"
+    echo "Ядро:               $kernel"
+    echo "Архитектура:        $architecture"
+    echo "Имя хоста:          $hostname_value"
+    echo "Система init:       $init_system"
+    echo "Интерфейс сети:     $network_interface"
+    echo "BBR доступен:       $bbr_available"
+    echo "SSH-порт настройки:  $SSH_PORT"
+    echo "IP-адреса:"
+    printf '%s\n' "$ip_addresses"
+    echo "========================================="
+    echo
+}
+
+install_pkg() {
+    case "$SYSTEM" in
+        debian)
+            apt-get install -y "$@"
+            ;;
+        rhel)
+            if command -v dnf >/dev/null 2>&1; then
+                dnf install -y "$@"
+            else
+                yum install -y "$@"
+            fi
+            ;;
+        arch)
+            pacman -S --noconfirm "$@"
+            ;;
+        *)
+            apt-get install -y "$@"
+            ;;
+    esac
+}
 
 echo "Начало настройки сервера..."
+
+echo "Выбрана система: $SYSTEM"
+show_system_details
+
+prepare_debian_repositories() {
+    if [ "$SYSTEM" != "debian" ] || [ ! -f /etc/os-release ]; then
+        return 0
+    fi
+
+    . /etc/os-release
+    if [ "${VERSION_CODENAME:-}" != "buster" ]; then
+        return 0
+    fi
+
+    echo "Обнаружен Debian 10 Buster: переключаю APT на архивные репозитории..."
+    if [ ! -f /etc/apt/sources.list.before-buster-archive ]; then
+        cp /etc/apt/sources.list /etc/apt/sources.list.before-buster-archive
+    fi
+
+    find /etc/apt -type f -name '*.list' -print0 | while IFS= read -r -d '' source_file; do
+        sed -i \
+            -e 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g' \
+            -e 's|https://deb.debian.org/debian|http://archive.debian.org/debian|g' \
+            -e 's|http://security.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
+            -e 's|https://security.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
+            "$source_file"
+    done
+
+    cat > /etc/apt/apt.conf.d/99-buster-archive <<'EOF'
+Acquire::Check-Valid-Until "false";
+Acquire::AllowInsecureRepositories "true";
+EOF
+}
 
 # Функция для обновления системы
 update_system() {
     echo "Обновление системы..."
-    sudo apt update && sudo apt upgrade -y
+    case "$SYSTEM" in
+        debian)
+            prepare_debian_repositories
+            apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
+            ;;
+        rhel)
+            if command -v dnf >/dev/null 2>&1; then
+                dnf upgrade -y
+            else
+                yum update -y
+            fi
+            ;;
+        arch)
+            pacman -Syu --noconfirm
+            ;;
+    esac
+    install_pkg ufw
+}
+
+setup_security_cron() {
+    echo "Настройка cron для обновлений безопасности..."
+
+    if ! command -v crontab >/dev/null 2>&1; then
+        case "$SYSTEM" in
+            debian)
+                install_pkg cron
+                ;;
+            rhel)
+                install_pkg cronie
+                ;;
+            arch)
+                install_pkg cronie
+                ;;
+        esac
+    fi
+
+    case "$SYSTEM" in
+        debian)
+            install_pkg unattended-upgrades
+            cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::Download-Upgradeable-Packages "1";
+APT::Periodic::AutocleanInterval "7";
+EOF
+
+            cat > /etc/apt/apt.conf.d/50unattended-upgrades <<'EOF'
+Unattended-Upgrade::Allowed-Origins {
+    "${distro_id}:${distro_codename}";
+    "${distro_id}:${distro_codename}-security";
+    "${distro_id}ESM:${distro_codename}";
+};
+
+Unattended-Upgrade::Package-Blacklist {
+};
+
+Unattended-Upgrade::AutoFixInterruptedDpkg "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "false";
+EOF
+
+            cat > /usr/local/sbin/security-update.sh <<'EOF'
+#!/bin/bash
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+unattended-upgrade -d
+EOF
+            ;;
+        rhel)
+            cat > /usr/local/sbin/security-update.sh <<'EOF'
+#!/bin/bash
+if command -v dnf >/dev/null 2>&1; then
+    dnf -y update --security
+else
+    yum -y update --security
+fi
+EOF
+            ;;
+        arch)
+            cat > /usr/local/sbin/security-update.sh <<'EOF'
+#!/bin/bash
+pacman -Sy --noconfirm
+EOF
+            ;;
+    esac
+
+    chmod 700 /usr/local/sbin/security-update.sh
+    echo "0 3 * * 1 root /usr/local/sbin/security-update.sh >> /var/log/security-update.log 2>&1" > /etc/cron.d/security-updates
+    chmod 644 /etc/cron.d/security-updates
+
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl restart cron 2>/dev/null || systemctl restart crond 2>/dev/null || true
+    fi
+
+    echo "Cron для security updates настроен"
 }
 
 # Настройка SSH
@@ -85,6 +321,10 @@ setup_ssh() {
 # Настройка UFW
 setup_ufw() {
     echo "Настройка UFW..."
+    if ! command -v ufw >/dev/null 2>&1; then
+        install_pkg ufw
+    fi
+
     # Включить UFW, если ещё не включён
     if ufw status | grep -q "Status: active"; then
         echo "UFW уже активен"
@@ -96,6 +336,9 @@ setup_ufw() {
     if ! ufw status | grep -q "ALLOW IN" | true; then
         ufw allow in on lo || true
     fi
+
+    # SSH is opened only temporarily by knockd after a valid knock sequence.
+    ufw delete allow "$SSH_PORT/tcp" 2>/dev/null || true
 
     # Правило для remnanode (2222)
 
@@ -111,7 +354,7 @@ setup_ufw() {
 # Установка и настройка Fail2ban
 setup_fail2ban() {
     echo "Установка Fail2ban..."
-    apt install -y fail2ban
+    install_pkg fail2ban
     # Если локальный файл уже есть, создаём резервную копию и пропускаем перезапись шаблона
     if [ -f /etc/fail2ban/jail.local ]; then
         echo "/etc/fail2ban/jail.local уже существует — создаю резервную копию и не перезаписываю"
@@ -1269,11 +1512,25 @@ setup_knockd() {
     read -r KNOCK_SEQUENCE
     KNOCK_SEQUENCE="${KNOCK_SEQUENCE:-7000,8000,9000}"
     
-    apt update -y
+    case "$SYSTEM" in
+        debian)
+            apt-get update -y
+            ;;
+        rhel)
+            if command -v dnf >/dev/null 2>&1; then
+                dnf makecache -y
+            else
+                yum makecache -y
+            fi
+            ;;
+        arch)
+            pacman -Sy --noconfirm
+            ;;
+    esac
     if dpkg -s knockd >/dev/null 2>&1 || command -v knockd >/dev/null 2>&1; then
         echo "knockd уже установлен, пропускаю установку"
     else
-        apt install -y knockd
+        install_pkg knockd
     fi
 
     # Конфигурация knockd.conf
@@ -1285,10 +1542,22 @@ UseSyslog
 sequence = $KNOCK_SEQUENCE
 seq_timeout = 20
 tcpflags = syn
-start_command = /bin/bash -c "ufw allow from %IP% to any port $SSH_PORT proto tcp"
+start_command = /bin/bash -c "/usr/sbin/ufw delete allow from %IP% to any port $SSH_PORT proto tcp >/dev/null 2>&1 || true; /usr/sbin/ufw allow from %IP% to any port $SSH_PORT proto tcp"
 cmd_timeout = 60
-stop_command = /bin/bash -c "ufw delete allow from %IP% to any port $SSH_PORT proto tcp"
+stop_command = /bin/bash -c "/usr/sbin/ufw delete allow from %IP% to any port $SSH_PORT proto tcp"
 EOF
+
+    # UFW must be able to update /etc/ufw/user.rules when knockd opens SSH.
+    mkdir -p /etc/systemd/system/knockd.service.d
+    cat > /etc/systemd/system/knockd.service.d/ufw.conf <<'EOF'
+[Service]
+User=root
+Group=root
+NoNewPrivileges=no
+ProtectSystem=off
+EOF
+
+    systemctl daemon-reload
 
     # Определение интерфейса
     INTERFACE=$(ip route | grep default | awk '{print $5}')
@@ -1305,12 +1574,39 @@ EOF
         echo "KNOCKD_OPTS=\"-i $INTERFACE\"" >> /etc/default/knockd
     fi
 
+    # Debian's packaged knockd unit can be static and therefore does not start
+    # after reboot. Use a native unit with an explicit multi-user target.
+    cat > /etc/systemd/system/knockd-autostart.service <<EOF
+[Unit]
+Description=Start knockd after network initialization
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl start knockd.service
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable knockd-autostart.service
+
     # Простая проверка конфигурации knockd — наличие ключевого параметра sequence
     if [ -f /etc/knockd.conf ]; then
         if grep -q "sequence" /etc/knockd.conf; then
-            systemctl enable knockd
-            systemctl start knockd
-            echo "Knockd настроен на интерфейсе $INTERFACE с последовательностью: $KNOCK_SEQUENCE"
+            if systemctl cat knockd 2>/dev/null | grep -q '^\[Install\]'; then
+                systemctl enable knockd
+            else
+                echo "knockd использует SysV-конфигурацию без [Install]; включение через systemctl enable не требуется"
+            fi
+            if systemctl restart knockd; then
+                echo "Knockd настроен на интерфейсе $INTERFACE с последовательностью: $KNOCK_SEQUENCE"
+            else
+                echo "Не удалось запустить knockd. Проверьте: systemctl status knockd"
+            fi
         else
             echo "В /etc/knockd.conf не найдено 'sequence'. Knockd не запущен. Проверьте конфигурацию." 
         fi
@@ -1406,6 +1702,38 @@ EOF
     fi
 }
 
+enable_bbr() {
+    echo "Включение BBR..."
+
+    modprobe tcp_bbr 2>/dev/null || true
+
+    if ! sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        echo "BBR недоступен в текущем ядре. Пропускаю настройку."
+        return 0
+    fi
+
+    mkdir -p /etc/sysctl.d
+    BBR_CONF_CREATED=0
+    if [ ! -f /etc/sysctl.d/99-bbr.conf ]; then
+        cat > /etc/sysctl.d/99-bbr.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+        BBR_CONF_CREATED=1
+    fi
+
+    if sysctl -p /etc/sysctl.d/99-bbr.conf >/tmp/bbr_sysctl_test.out 2>/tmp/bbr_sysctl_test.err; then
+        echo "BBR включен"
+    else
+        echo "Ошибка при применении настроек BBR:"
+        cat /tmp/bbr_sysctl_test.err
+        if [ "$BBR_CONF_CREATED" -eq 1 ]; then
+            rm -f /etc/sysctl.d/99-bbr.conf
+        fi
+        return 1
+    fi
+}
+
 
 # Основной поток
 main() {
@@ -1413,8 +1741,10 @@ main() {
     setup_ssh
     setup_ufw
     setup_fail2ban
+    setup_security_cron
     disable_ping
     disable_ipv6
+    enable_bbr
     setup_knockd
 
 
