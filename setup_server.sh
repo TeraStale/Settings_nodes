@@ -157,12 +157,33 @@ Acquire::AllowInsecureRepositories "true";
 EOF
 }
 
+configure_ubuntu_security_https() {
+    if [ ! -f /etc/os-release ]; then
+        return 0
+    fi
+
+    . /etc/os-release
+    if [ "${ID:-}" != "ubuntu" ]; then
+        return 0
+    fi
+
+    find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
+        -exec sed -i 's|http://security.ubuntu.com/ubuntu|https://security.ubuntu.com/ubuntu|g' {} +
+
+    if grep -RqsF "https://security.ubuntu.com/ubuntu" /etc/apt/sources.list /etc/apt/sources.list.d; then
+        echo "Источник security-обновлений Ubuntu: https://security.ubuntu.com/ubuntu (${VERSION_CODENAME:-unknown}-security)"
+    else
+        echo "Источник security.ubuntu.com не найден в APT; unattended-upgrades будет использовать настроенные APT-источники."
+    fi
+}
+
 # Функция для обновления системы
 update_system() {
     echo "Обновление системы..."
     case "$SYSTEM" in
         debian)
             prepare_debian_repositories
+            configure_ubuntu_security_https
             apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
             ;;
         rhel)
@@ -218,6 +239,12 @@ EOF
             cat > /usr/local/sbin/security-update.sh <<'EOF'
 #!/bin/bash
 export DEBIAN_FRONTEND=noninteractive
+if [ -f /etc/os-release ]; then
+    . /etc/os-release
+    if [ "${ID:-}" = "ubuntu" ]; then
+        echo "Обновление security-пакетов из https://security.ubuntu.com/ubuntu (${VERSION_CODENAME:-unknown}-security)"
+    fi
+fi
 apt-get update
 unattended-upgrade -d
 EOF
