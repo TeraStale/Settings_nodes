@@ -56,7 +56,7 @@ main() {
             echo ""
             echo "Параметры для запуска:"
             echo "  SSH_KEY - публичный ключ SSH (обязательный)"
-            echo "  SSH_PORT - порт SSH (опционально, по умолчанию 10022)"
+            echo "  SSH_PORT - порт SSH (опционально, по умолчанию 22)"
             echo ""
             echo "Пример: $0 \"ssh-rsa AAAA... user@host\" 2222"
             echo ""
@@ -69,7 +69,7 @@ main() {
                 SSH_KEY="$1"
             fi
             
-            SSH_PORT="${2:-10022}"
+            SSH_PORT="${2:-22}"
             
             if [ -z "$SSH_KEY" ]; then
                 echo -e "${RED}[X] SSH ключ пуст. Отмена.${NC}"

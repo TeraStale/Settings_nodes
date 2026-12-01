@@ -3,13 +3,13 @@
 #sudo ./setup_server.sh <SSH_PUB_KEY> [SSH_PORT] 
 # Скрипт для автоматической настройки сервера защиты на Ubuntu
 # Запускать с sudo: sudo ./setup_server.sh
-# Параметры: публичный ключ SSH, порт SSH (по умолчанию 10022)
+# Параметры: публичный ключ SSH, порт SSH (по умолчанию 22)
 
 set -e  # Остановить при ошибке
 
 # Параметры
 SSH_KEY="$1"
-SSH_PORT="${2:-10022}"
+SSH_PORT="${2:-22}"
 SYSTEM="${3:-}"
 
 # Выбор целевой системы
@@ -17,21 +17,22 @@ prompt_system() {
     echo "Выберите систему, под которую будет использоваться скрипт:"
     echo "1) Ubuntu/Debian"
     echo "2) RHEL/CentOS/Fedora"
-    echo "3) Arch Linux"
-    echo "4) Автоопределение"
+    echo "3) Автоопределение"
     read -r SYSTEM_CHOICE
 
-    case "${SYSTEM_CHOICE:-4}" in
+    case "${SYSTEM_CHOICE:-3}" in
         1) SYSTEM="debian" ;;
         2) SYSTEM="rhel" ;;
-        3) SYSTEM="arch" ;;
         *)
             if [ -f /etc/os-release ]; then
                 . /etc/os-release
                 case "${ID:-}" in
                     ubuntu|debian) SYSTEM="debian" ;;
                     centos|rhel|rocky|almalinux|fedora) SYSTEM="rhel" ;;
-                    arch|manjaro) SYSTEM="arch" ;;
+                    arch|manjaro)
+                        echo "Arch Linux больше не поддерживается."
+                        exit 1
+                        ;;
                     *) SYSTEM="debian" ;;
                 esac
             else
@@ -48,7 +49,10 @@ fi
 case "$SYSTEM" in
     debian) PKG_MANAGER="apt-get" ;;
     rhel) PKG_MANAGER="dnf" ;;
-    arch) PKG_MANAGER="pacman" ;;
+    arch|manjaro)
+        echo "Arch Linux больше не поддерживается."
+        exit 1
+        ;;
     *) SYSTEM="debian" ; PKG_MANAGER="apt-get" ;;
 esac
 
@@ -112,9 +116,6 @@ install_pkg() {
                 yum install -y "$@"
             fi
             ;;
-        arch)
-            pacman -S --noconfirm "$@"
-            ;;
         *)
             apt-get install -y "$@"
             ;;
@@ -171,9 +172,6 @@ update_system() {
                 yum update -y
             fi
             ;;
-        arch)
-            pacman -Syu --noconfirm
-            ;;
     esac
     install_pkg ufw
 }
@@ -187,9 +185,6 @@ setup_security_cron() {
                 install_pkg cron
                 ;;
             rhel)
-                install_pkg cronie
-                ;;
-            arch)
                 install_pkg cronie
                 ;;
         esac
@@ -237,12 +232,6 @@ else
 fi
 EOF
             ;;
-        arch)
-            cat > /usr/local/sbin/security-update.sh <<'EOF'
-#!/bin/bash
-pacman -Sy --noconfirm
-EOF
-            ;;
     esac
 
     chmod 700 /usr/local/sbin/security-update.sh
@@ -273,27 +262,80 @@ setup_ssh() {
     mkdir -p ~/.ssh
     chmod 700 ~/.ssh
 
-    # Добавление публичного ключа (только если его нет в authorized_keys)
-    if [ -n "$SSH_KEY" ]; then
-        if [ -f ~/.ssh/authorized_keys ] && grep -Fq "$SSH_KEY" ~/.ssh/authorized_keys; then
-            echo "SSH ключ уже присутствует в ~/.ssh/authorized_keys"
+    add_ssh_key() {
+        local key="$1"
+        local authorized_keys="$HOME/.ssh/authorized_keys"
+        local choice
+        local temp_file
+
+        if [ -f "$authorized_keys" ] && grep -Fqx -- "$key" "$authorized_keys"; then
+            echo "SSH ключ уже присутствует в $authorized_keys"
+            echo "1) Заменить существующую запись"
+            echo "2) Оставить как есть"
+            read -r -p "Выберите действие [1/2]: " choice
+
+            case "$choice" in
+                1)
+                    temp_file=$(mktemp)
+                    awk -v key="$key" '$0 != key { print } END { print key }' "$authorized_keys" > "$temp_file"
+                    cat "$temp_file" > "$authorized_keys"
+                    rm -f "$temp_file"
+                    chmod 600 "$authorized_keys"
+                    echo "SSH ключ заменён в $authorized_keys"
+                    ;;
+                2)
+                    echo "Существующий SSH ключ оставлен без изменений"
+                    ;;
+                *)
+                    echo "Неверный выбор. Существующий SSH ключ оставлен без изменений"
+                    ;;
+            esac
         else
-            echo "$SSH_KEY" >> ~/.ssh/authorized_keys
-            chmod 600 ~/.ssh/authorized_keys
+            echo "$key" >> "$authorized_keys"
+            chmod 600 "$authorized_keys"
         fi
+    }
+
+    if [ -n "$SSH_KEY" ]; then
+        add_ssh_key "$SSH_KEY"
     else
         echo "Публичный ключ не предоставлен. Введите публичный ключ SSH:"
         read -r SSH_KEY_INPUT
         if [ -n "$SSH_KEY_INPUT" ]; then
-            if [ -f ~/.ssh/authorized_keys ] && grep -Fq "$SSH_KEY_INPUT" ~/.ssh/authorized_keys; then
-                echo "Введённый SSH ключ уже присутствует"
-            else
-                echo "$SSH_KEY_INPUT" >> ~/.ssh/authorized_keys
-                chmod 600 ~/.ssh/authorized_keys
-            fi
+            add_ssh_key "$SSH_KEY_INPUT"
         else
             echo "Ключ не введен. Добавьте его вручную в ~/.ssh/authorized_keys"
         fi
+    fi
+
+    echo "Настроить SSH только на IPv4-адресе интерфейса wt0?"
+    echo "1) Да, слушать адрес wt0"
+    echo "2) Нет, оставить настройки прослушивания без изменений"
+    if [ -t 0 ]; then
+        if ! read -r -p "Выберите действие [1/2]: " bind_choice; then
+            bind_choice=2
+        fi
+
+        case "$bind_choice" in
+            1)
+                wt0_ip=$(ip -4 -o addr show dev wt0 2>/dev/null | awk '$3 == "inet" { sub(/\/.*/, "", $4); print $4; exit }')
+                if [ -z "$wt0_ip" ]; then
+                    echo "IPv4-адрес интерфейса wt0 не найден. Настройки прослушивания оставлены без изменений."
+                else
+                    sed -i -E '/^[[:space:]]*(AddressFamily|ListenAddress)[[:space:]]/Id' /etc/ssh/sshd_config
+                    printf '\nAddressFamily inet\nListenAddress %s\n' "$wt0_ip" >> /etc/ssh/sshd_config
+                    echo "SSH будет слушать IPv4-адрес wt0: $wt0_ip (порт $SSH_PORT)"
+                fi
+                ;;
+            2)
+                echo "Настройки прослушивания SSH оставлены без изменений"
+                ;;
+            *)
+                echo "Неверный выбор. Настройки прослушивания SSH оставлены без изменений"
+                ;;
+        esac
+    else
+        echo "Терминал недоступен. Настройки прослушивания SSH оставлены без изменений"
     fi
 
     # Отключение PasswordAuthentication
@@ -337,14 +379,27 @@ setup_ufw() {
         ufw allow in on lo || true
     fi
 
-    # SSH is opened only temporarily by knockd after a valid knock sequence.
+    # Remove any unrestricted SSH rule before adding the wt0 source-specific rule.
     ufw delete allow "$SSH_PORT/tcp" 2>/dev/null || true
+
+    # SSH access from this host is allowed on wt0 before the general deny rule.
+    if ! ufw status | awk -v port="${SSH_PORT}/tcp" -v source="100.123.165.30" '
+        index($0, port) && index($0, "on wt0") && index($0, source) { found = 1 }
+        END { exit !found }
+    '; then
+        ufw insert 1 allow in on wt0 from 100.123.165.30 to any port "$SSH_PORT" proto tcp
+    fi
 
     # Правило для remnanode (2222)
 
 
-    # Запрет стандартного 22, если ещё не запрещён
-    if ! ufw status | grep -q "22/tcp"; then
+    # Запрет SSH-порта для остальных источников, если правило ещё не добавлено
+    if ! ufw status | grep -Eq "^[[:space:]]*${SSH_PORT}/tcp[[:space:]]+DENY IN[[:space:]]+Anywhere([[:space:]]|$)"; then
+        ufw deny "$SSH_PORT/tcp"
+    fi
+
+    # Запрет стандартного 22, если используется другой SSH-порт
+    if [ "$SSH_PORT" != "22" ] && ! ufw status | grep -Eq '^[[:space:]]*22/tcp[[:space:]]+DENY IN[[:space:]]+Anywhere([[:space:]]|$)'; then
         ufw deny 22/tcp
     fi
 
@@ -1502,118 +1557,6 @@ EOF
     fi
 }
 
-# Установка knockd
-# Установка knockd
-setup_knockd() {
-    echo "Установка knockd..."
-    
-    # Запрос последовательности портов для knock
-    echo "Введите последовательность портов для port knocking (по умолчанию: 7000,8000,9000):"
-    read -r KNOCK_SEQUENCE
-    KNOCK_SEQUENCE="${KNOCK_SEQUENCE:-7000,8000,9000}"
-    
-    case "$SYSTEM" in
-        debian)
-            apt-get update -y
-            ;;
-        rhel)
-            if command -v dnf >/dev/null 2>&1; then
-                dnf makecache -y
-            else
-                yum makecache -y
-            fi
-            ;;
-        arch)
-            pacman -Sy --noconfirm
-            ;;
-    esac
-    if dpkg -s knockd >/dev/null 2>&1 || command -v knockd >/dev/null 2>&1; then
-        echo "knockd уже установлен, пропускаю установку"
-    else
-        install_pkg knockd
-    fi
-
-    # Конфигурация knockd.conf
-    cat > /etc/knockd.conf <<EOF
-[options]
-UseSyslog
-
-[openSSH]
-sequence = $KNOCK_SEQUENCE
-seq_timeout = 20
-tcpflags = syn
-start_command = /bin/bash -c "/usr/sbin/ufw delete allow from %IP% to any port $SSH_PORT proto tcp >/dev/null 2>&1 || true; /usr/sbin/ufw allow from %IP% to any port $SSH_PORT proto tcp"
-cmd_timeout = 60
-stop_command = /bin/bash -c "/usr/sbin/ufw delete allow from %IP% to any port $SSH_PORT proto tcp"
-EOF
-
-    # UFW must be able to update /etc/ufw/user.rules when knockd opens SSH.
-    mkdir -p /etc/systemd/system/knockd.service.d
-    cat > /etc/systemd/system/knockd.service.d/ufw.conf <<'EOF'
-[Service]
-User=root
-Group=root
-NoNewPrivileges=no
-ProtectSystem=off
-EOF
-
-    systemctl daemon-reload
-
-    # Определение интерфейса
-    INTERFACE=$(ip route | grep default | awk '{print $5}')
-    if [ -z "$INTERFACE" ]; then
-        INTERFACE="eth0"  # По умолчанию
-    fi
-
-    # Конфигурация /etc/default/knockd
-    sed -i 's/START_KNOCKD=0/START_KNOCKD=1/' /etc/default/knockd || true
-    # Установить KNOCKD_OPTS или заменить существующую строку
-    if grep -q "KNOCKD_OPTS" /etc/default/knockd 2>/dev/null; then
-        sed -i "s|^#\?KNOCKD_OPTS=.*|KNOCKD_OPTS=\"-i $INTERFACE\"|" /etc/default/knockd || true
-    else
-        echo "KNOCKD_OPTS=\"-i $INTERFACE\"" >> /etc/default/knockd
-    fi
-
-    # Debian's packaged knockd unit can be static and therefore does not start
-    # after reboot. Use a native unit with an explicit multi-user target.
-    cat > /etc/systemd/system/knockd-autostart.service <<EOF
-[Unit]
-Description=Start knockd after network initialization
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/bin/systemctl start knockd.service
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    systemctl daemon-reload
-    systemctl enable knockd-autostart.service
-
-    # Простая проверка конфигурации knockd — наличие ключевого параметра sequence
-    if [ -f /etc/knockd.conf ]; then
-        if grep -q "sequence" /etc/knockd.conf; then
-            if systemctl cat knockd 2>/dev/null | grep -q '^\[Install\]'; then
-                systemctl enable knockd
-            else
-                echo "knockd использует SysV-конфигурацию без [Install]; включение через systemctl enable не требуется"
-            fi
-            if systemctl restart knockd; then
-                echo "Knockd настроен на интерфейсе $INTERFACE с последовательностью: $KNOCK_SEQUENCE"
-            else
-                echo "Не удалось запустить knockd. Проверьте: systemctl status knockd"
-            fi
-        else
-            echo "В /etc/knockd.conf не найдено 'sequence'. Knockd не запущен. Проверьте конфигурацию." 
-        fi
-    else
-        echo "/etc/knockd.conf не найден — пропускаю запуск knockd"
-    fi
-}
 
 # Отключение IPv6
 disable_ipv6() {
@@ -1745,7 +1688,7 @@ main() {
     disable_ping
     disable_ipv6
     enable_bbr
-    setup_knockd
+
 
 
     echo "Настройка завершена. Перезагрузите сервер для применения всех изменений: sudo reboot"
